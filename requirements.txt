@@ -1,0 +1,13 @@
+fastapi
+uvicorn
+sqlalchemy
+asyncpg
+psycopg2-binary
+python-jose[cryptography]
+razorpay
+python-dotenv
+pydantic
+pydantic-settings
+httpx
+passlib[bcrypt]
+bcrypt

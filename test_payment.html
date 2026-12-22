@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html>
+<head><title>Razorpay Test</title></head>
+<body>
+  <h3>Razorpay Test Payment</h3>
+  <button onclick="pay()">Pay ₹100 (PAC Plan)</button>
+  <pre id="result"></pre>
+
+  <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
+  <script>
+    function pay() {
+      var options = {
+        key: "rzp_test_UEdnkEdD14jqxP",
+        amount: 10000,
+        currency: "INR",
+        order_id: "order_UF0nAY1JP268Og",
+        name: "Lendrix",
+        description: "PAC Membership",
+        handler: function(response) {
+          document.getElementById("result").innerText = JSON.stringify(response, null, 2);
+          console.log(response);
+        },
+        prefill: {
+          email: "pk520817@gmail.com"
+        },
+        theme: { color: "#3399cc" }
+      };
+      var rzp = new Razorpay(options);
+      rzp.open();
+    }
+  </script>
+</body>
+</html>
