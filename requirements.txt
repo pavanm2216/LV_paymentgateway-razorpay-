@@ -1,6 +1,6 @@
 fastapi
 uvicorn
-sqlalchemy
+sqlalchemy[asyncio]
 asyncpg
 psycopg2-binary
 python-jose[cryptography]
@@ -11,3 +11,4 @@ pydantic-settings
 httpx
 passlib[bcrypt]
 bcrypt
+greenlet
