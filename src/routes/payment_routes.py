@@ -36,6 +36,15 @@ async def create_order(
     return await ctrl.create_order(db, user, body.plan_code)
 
 
+@router.post("/client/payment/verify-payment/{order_id}")
+async def verify_payment(
+    order_id: str,
+    user: CLUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await ctrl.verify_payment(db, user, order_id)
+
+
 @router.get("/client/payment/payment-details/{order_id}")
 async def payment_details(
     order_id: str,

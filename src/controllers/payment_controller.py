@@ -45,6 +45,14 @@ async def create_order(db: AsyncSession, user: CLUser, plan_code: str):
     return order
 
 
+async def verify_payment(db: AsyncSession, user: CLUser, order_id: str):
+    result = await svc.verify_payment_by_order(db, order_id, user.email)
+    if not result:
+        raise HTTPException(status_code=404, detail="Order not found")
+    _log("payment_controller", f"Verified payment for order {order_id} user_id={user.id}")
+    return result
+
+
 async def get_payment_details(db: AsyncSession, user: CLUser, order_id: str, payment_id: str = None):
     order = await svc.get_order_by_id(db, order_id, user.email, payment_id)
     if not order:
