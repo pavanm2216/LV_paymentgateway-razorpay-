@@ -8,7 +8,14 @@ from sqlalchemy import select, update
 from src.config.settings import settings
 from src.models.models import MembershipPlan, PaymentOrder, PaymentTransaction, UserMembership
 
-client = razorpay.Client(auth=(settings.RAZORPAY_KEY_ID, settings.RAZORPAY_KEY_SECRET))
+client = None
+
+
+def get_client():
+    global client
+    if client is None:
+        client = razorpay.Client(auth=(settings.RAZORPAY_KEY_ID, settings.RAZORPAY_KEY_SECRET))
+    return client
 
 
 def generate_order_id() -> str:
@@ -41,14 +48,14 @@ async def create_razorpay_order(db: AsyncSession, user_id, user_email: str, plan
         return None, "Plan not found"
 
     order_id = generate_order_id()
-    rz_order = client.order.create({
+    rz_order = get_client().order.create({
         "amount": plan.amount * 100,  # convert rupees to paise
         "currency": "INR",
         "receipt": order_id,
     })
 
     # Generate payment link from the order
-    payment_link = client.payment_link.create({
+    payment_link = get_client().payment_link.create({
         "amount": plan.amount * 100,  # convert rupees to paise
         "currency": "INR",
         "description": f"{plan.plan_name} Membership",
@@ -181,7 +188,7 @@ async def create_payment_link(db: AsyncSession, user_id, user_email: str, plan_c
 
     order_id = generate_order_id()
 
-    payment_link = client.payment_link.create({
+    payment_link = get_client().payment_link.create({
         "amount": plan.amount,
         "currency": "INR",
         "description": f"{plan.plan_name} Membership",
@@ -262,7 +269,7 @@ async def get_order_by_id(db: AsyncSession, order_id: str, user_email: str, paym
     live_details = {}
     if o_plink_id:
         try:
-            link = client.payment_link.fetch(o_plink_id)
+            link = get_client().payment_link.fetch(o_plink_id)
             live_status = link.get("status")  # created, partially_paid, paid, cancelled, expired
             live_details = {
                 "payment_link_id": o_plink_id,
@@ -279,7 +286,7 @@ async def get_order_by_id(db: AsyncSession, order_id: str, user_email: str, paym
                 live_details["payment_status"] = link_payments[0].get("status")
 
                 if rz_payment_id:
-                    pay = client.payment.fetch(rz_payment_id)
+                    pay = get_client().payment.fetch(rz_payment_id)
                     live_details["method"] = pay.get("method")
                     live_details["vpa"] = pay.get("vpa")
                     live_details["upi_transaction_id"] = pay.get("acquirer_data", {}).get("rrn")
