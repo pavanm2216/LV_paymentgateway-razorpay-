@@ -6,7 +6,7 @@ from datetime import datetime, timezone, timedelta
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update
 from src.config.settings import settings
-from src.models.models import MembershipPlan, PaymentOrder, PaymentTransaction, UserMembership
+from src.models.models import MembershipPlan, PaymentOrder, PaymentTransaction, UserMembership, WebhookEvent
 
 client = None
 
@@ -522,17 +522,95 @@ def check_webhook_signature(signature: str, body: bytes):
     return None
 
 
-async def handle_payment_webhook(db: AsyncSession, payload: dict):
+async def get_payment_status(db: AsyncSession, order_id: str, user_email: str = None):
+    query = select(PaymentOrder).where(PaymentOrder.order_id == order_id)
+    if user_email:
+        query = query.where(PaymentOrder.user_email == user_email)
+    result = await db.execute(query)
+    order = result.scalar_one_or_none()
+    if not order:
+        return None
+
+    txn_result = await db.execute(select(PaymentTransaction).where(PaymentTransaction.order_id == order_id))
+    txn = txn_result.scalar_one_or_none()
+
+    mem_status = None
+    if txn:
+        mem_result = await db.execute(
+            select(UserMembership).where(UserMembership.user_id == txn.user_id, UserMembership.is_current == True)
+        )
+        mem = mem_result.scalar_one_or_none()
+        mem_status = mem.status if mem else None
+
+    return {
+        "order_id": order.order_id,
+        "payment_id": order.razorpay_payment_id or order.cf_payment_id,
+        "user_id": str(txn.user_id) if txn else None,
+        "amount": order.amount,
+        "currency": "INR",
+        "payment_status": order.payment_status,
+        "membership_status": mem_status,
+        "payment_method": txn.payment_method if txn else None,
+        "created_at": order.created_at,
+        "updated_at": order.updated_at,
+        "failure_reason": order.failure_reason,
+        "refund_status": order.refund_status,
+    }
+
+
+async def get_admin_payments(db: AsyncSession, status: str = None, page: int = 1, limit: int = 20):
+    from src.models.models import CLUser
+    offset = (page - 1) * limit
+    query = select(PaymentOrder)
+    if status:
+        query = query.where(PaymentOrder.payment_status == status.upper())
+    query = query.order_by(PaymentOrder.created_at.desc()).offset(offset).limit(limit)
+    result = await db.execute(query)
+    orders = result.scalars().all()
+
+    data = []
+    for o in orders:
+        txn_result = await db.execute(select(PaymentTransaction).where(PaymentTransaction.order_id == o.order_id))
+        txn = txn_result.scalar_one_or_none()
+        user = None
+        if txn:
+            user_result = await db.execute(select(CLUser).where(CLUser.id == txn.user_id))
+            user = user_result.scalar_one_or_none()
+        data.append({
+            "order_id": o.order_id,
+            "razorpay_order_id": o.razorpay_order_id,
+            "razorpay_payment_id": o.razorpay_payment_id or o.cf_payment_id,
+            "customer_name": user.full_name if user else None,
+            "email": o.user_email,
+            "amount": o.amount,
+            "payment_method": txn.payment_method if txn else None,
+            "payment_status": o.payment_status,
+            "membership_status": txn.payment_status if txn else None,
+            "created_at": o.created_at,
+        })
+    return data
+
+
+async def handle_payment_webhook(db: AsyncSession, payload: dict, event_id: str = None):
     event = payload.get("event", "")
+
+    # Idempotency — skip already processed events
+    if event_id:
+        existing = await db.execute(select(WebhookEvent).where(WebhookEvent.event_id == event_id))
+        if existing.scalar_one_or_none():
+            return
+        db.add(WebhookEvent(event_id=event_id, event_type=event))
+
     entity = payload.get("payload", {}).get("payment", {}).get("entity", {})
     payment_link_entity = payload.get("payload", {}).get("payment_link", {}).get("entity", {})
+    refund_entity = payload.get("payload", {}).get("refund", {}).get("entity", {})
 
     razorpay_payment_id = entity.get("id")
     razorpay_order_id = entity.get("order_id")
     notes = entity.get("notes") or payment_link_entity.get("notes", {})
     internal_order_id = notes.get("order_id") if notes else None
 
-    # Try to find order by razorpay_order_id first, fallback to internal order_id from notes
+    # Find order
     payment_order = None
     if razorpay_order_id:
         result = await db.execute(select(PaymentOrder).where(PaymentOrder.razorpay_order_id == razorpay_order_id))
@@ -541,29 +619,59 @@ async def handle_payment_webhook(db: AsyncSession, payload: dict):
         result = await db.execute(select(PaymentOrder).where(PaymentOrder.order_id == internal_order_id))
         payment_order = result.scalar_one_or_none()
     if not payment_order:
-        return  # unknown order, ignore silently
+        await db.commit()
+        return
 
     txn_result = await db.execute(select(PaymentTransaction).where(PaymentTransaction.order_id == payment_order.order_id))
     transaction = txn_result.scalar_one_or_none()
     now = datetime.utcnow()
 
-    if event in ("payment.captured", "order.paid"):
-        payment_order.is_paid = True
-        payment_order.order_status = "PAID"
-        payment_order.payment_status = "SUCCESS"
+    if event == "payment.authorized":
+        payment_order.payment_status = "AUTHORIZED"
         payment_order.razorpay_payment_id = razorpay_payment_id
-        payment_order.paid_at = now
         if transaction:
-            transaction.payment_status = "SUCCESS"
-            transaction.cashfree_payment_id = razorpay_payment_id
-            transaction.payment_time = now
-            await _activate_membership(db, transaction.user_id, payment_order.plan, payment_order.order_id, now)
+            transaction.payment_status = "AUTHORIZED"
+
+    elif event in ("payment.captured", "order.paid"):
+        if not payment_order.is_paid:
+            payment_order.is_paid = True
+            payment_order.order_status = "PAID"
+            payment_order.payment_status = "SUCCESS"
+            payment_order.razorpay_payment_id = razorpay_payment_id
+            payment_order.paid_at = now
+            if transaction:
+                transaction.payment_status = "SUCCESS"
+                transaction.cashfree_payment_id = razorpay_payment_id
+                transaction.payment_time = now
+                transaction.payment_method = entity.get("method")
+                await _activate_membership(db, transaction.user_id, payment_order.plan, payment_order.order_id, now)
 
     elif event == "payment.failed":
         payment_order.order_status = "FAILED"
         payment_order.payment_status = "FAILED"
+        payment_order.failure_reason = entity.get("error_description") or entity.get("error_code")
         if transaction:
             transaction.payment_status = "FAILED"
+
+    elif event == "refund.created":
+        payment_order.refund_status = "REFUND_INITIATED"
+        payment_order.payment_status = "REFUND_INITIATED"
+        if transaction:
+            transaction.refund_status = "REFUND_INITIATED"
+
+    elif event == "refund.processed":
+        payment_order.refund_status = "REFUNDED"
+        payment_order.payment_status = "REFUNDED"
+        payment_order.is_paid = False
+        if transaction:
+            transaction.refund_status = "REFUNDED"
+            transaction.refunded_amount = refund_entity.get("amount", 0)
+
+    elif event == "refund.failed":
+        payment_order.refund_status = "REFUND_FAILED"
+        payment_order.payment_status = "REFUND_FAILED"
+        if transaction:
+            transaction.refund_status = "REFUND_FAILED"
 
     await db.commit()
 

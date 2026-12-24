@@ -71,7 +71,18 @@ async def verify_webhook_signature(signature: str, body: bytes):
     return svc.check_webhook_signature(signature, body)
 
 
-async def handle_webhook(db: AsyncSession, payload: dict):
+async def handle_webhook(db: AsyncSession, payload: dict, event_id: str = None):
     event = payload.get("event", "")
-    await svc.handle_payment_webhook(db, payload)
-    _log("payment_controller", f"Webhook processed event={event}")
+    await svc.handle_payment_webhook(db, payload, event_id)
+    _log("payment_controller", f"Webhook processed event={event} event_id={event_id}")
+
+
+async def get_payment_status(db: AsyncSession, order_id: str, user_email: str = None):
+    result = await svc.get_payment_status(db, order_id, user_email)
+    if not result:
+        raise HTTPException(status_code=404, detail="Order not found")
+    return result
+
+
+async def get_admin_payments(db: AsyncSession, status: str = None, page: int = 1, limit: int = 20):
+    return await svc.get_admin_payments(db, status, page, limit)

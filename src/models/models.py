@@ -1,5 +1,5 @@
 import uuid as uuid_pkg
-from sqlalchemy import Column, Integer, String, BigInteger, Boolean, DateTime, ForeignKey, Numeric, Text, func
+from sqlalchemy import Column, Integer, String, BigInteger, Boolean, DateTime, ForeignKey, Numeric, Text, func, UniqueConstraint
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import DeclarativeBase, relationship
 
@@ -64,14 +64,17 @@ class PaymentOrder(Base):
     amount = Column(Integer, nullable=False)
     cf_order_id = Column(String, nullable=True)
     cf_payment_id = Column(String, nullable=True)
-    razorpay_order_id = Column(String, nullable=True, index=True)  # order_xxx
-    razorpay_payment_id = Column(String, nullable=True)  # pay_xxx
+    razorpay_order_id = Column(String, nullable=True, index=True)
+    razorpay_payment_id = Column(String, nullable=True)
     payment_session_id = Column(String, nullable=True)
-    razorpay_payment_link_id = Column(String, nullable=True)  # plink_XXX
+    razorpay_payment_link_id = Column(String, nullable=True)
     payment_status = Column(String, default="PENDING")
     order_status = Column(String, default="PENDING")
     is_paid = Column(Boolean, default=False)
+    failure_reason = Column(Text, nullable=True)
+    refund_status = Column(String, nullable=True)
     created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
     paid_at = Column(DateTime, nullable=True)
 
 
@@ -97,6 +100,15 @@ class PaymentTransaction(Base):
     user = relationship("CLUser", back_populates="transactions")
     plan = relationship("MembershipPlan", back_populates="transactions")
     refunds = relationship("PaymentRefund", back_populates="transaction")
+
+
+class WebhookEvent(Base):
+    __tablename__ = "CL_WebhookEvents"
+
+    id = Column(Integer, primary_key=True, index=True)
+    event_id = Column(String, unique=True, nullable=False, index=True)
+    event_type = Column(String, nullable=False)
+    processed_at = Column(DateTime, server_default=func.now())
 
 
 class PaymentRefund(Base):

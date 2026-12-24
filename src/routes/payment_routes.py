@@ -82,5 +82,26 @@ async def razorpay_webhook(
     sig_err = await ctrl.verify_webhook_signature(x_razorpay_signature, body)
     if sig_err:
         return JSONResponse(status_code=400, content={"detail": sig_err})
-    await ctrl.handle_webhook(db, payload)
+    event_id = payload.get("id")  # Razorpay event ID for idempotency
+    await ctrl.handle_webhook(db, payload, event_id)
     return JSONResponse(status_code=200, content={"status": "ok"})
+
+
+@router.get("/payments/status/{order_id}")
+async def payment_status(
+    order_id: str,
+    user: CLUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await ctrl.get_payment_status(db, order_id, user.email)
+
+
+@router.get("/api/admin/payments")
+async def admin_payments(
+    status: str = Query(None, description="Filter: SUCCESS, FAILED, PENDING, REFUNDED, AUTHORIZED"),
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100),
+    user: CLUser = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await ctrl.get_admin_payments(db, status, page, limit)
