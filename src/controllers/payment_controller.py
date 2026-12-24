@@ -67,10 +67,11 @@ async def get_payment_history(db: AsyncSession, user: CLUser, page: int, limit: 
     return {"page": page, "limit": limit, "data": orders}
 
 
-async def handle_webhook(db: AsyncSession, payload: dict, signature: str, body: bytes):
-    result, err = await svc.handle_payment_webhook(db, payload, signature, body)
-    if err:
-        raise HTTPException(status_code=400, detail=err)
+async def verify_webhook_signature(signature: str, body: bytes):
+    return svc.check_webhook_signature(signature, body)
+
+
+async def handle_webhook(db: AsyncSession, payload: dict):
     event = payload.get("event", "")
+    await svc.handle_payment_webhook(db, payload)
     _log("payment_controller", f"Webhook processed event={event}")
-    return result

@@ -32,6 +32,39 @@ def verify_razorpay_signature(razorpay_order_id: str, razorpay_payment_id: str, 
     return hmac.compare_digest(expected, signature)
 
 
+async def _activate_membership(db: AsyncSession, user_id, plan_code: str, order_id: str, now: datetime):
+    plan = await get_plan_by_code(db, plan_code)
+    if not plan:
+        return
+    end_date = now + timedelta(days=plan.duration_days) if plan.duration_days else None
+    mem_result = await db.execute(
+        select(UserMembership).where(UserMembership.user_id == user_id, UserMembership.is_current == True)
+    )
+    membership = mem_result.scalar_one_or_none()
+    if membership:
+        membership.plan_id = plan.id
+        membership.order_id = order_id
+        membership.status = "ACTIVE"
+        membership.start_date = now
+        membership.end_date = end_date
+        membership.activated_at = now
+    else:
+        db.add(UserMembership(
+            user_id=user_id, plan_id=plan.id, order_id=order_id,
+            status="ACTIVE", start_date=now, end_date=end_date,
+            activated_at=now, is_current=True,
+        ))
+    from src.models.models import CLUser
+    await db.execute(
+        update(CLUser).where(CLUser.id == user_id).values(
+            active_plan_code=plan.plan_code,
+            subscription_status="ACTIVE",
+            subscription_start_date=now,
+            subscription_end_date=end_date,
+        )
+    )
+
+
 async def get_active_plans(db: AsyncSession):
     result = await db.execute(select(MembershipPlan).where(MembershipPlan.is_active == True))
     return result.scalars().all()
@@ -72,9 +105,11 @@ async def create_razorpay_order(db: AsyncSession, user_id, user_email: str, plan
         plan=plan_code,
         amount=plan.amount,
         cf_order_id=rz_order["id"],
+        razorpay_order_id=rz_order["id"],
         payment_session_id=rz_order["id"],
-        razorpay_payment_link_id=payment_link["id"],  # store plink_XXX
+        razorpay_payment_link_id=payment_link["id"],
         order_status="PENDING",
+        payment_status="PENDING",
         is_paid=False,
     )
     db.add(payment_order)
@@ -243,65 +278,100 @@ async def verify_payment_by_order(db: AsyncSession, order_id: str, user_email: s
         return None
 
     o_order_id = order.order_id
-    o_plan = order.plan
     o_is_paid = order.is_paid
+    o_order_status = order.order_status
+    o_payment_status = order.payment_status
+    o_razorpay_payment_id = order.razorpay_payment_id or order.cf_payment_id
     o_plink_id = order.razorpay_payment_link_id
 
-    txn_result = await db.execute(
-        select(PaymentTransaction).where(PaymentTransaction.order_id == order_id)
-    )
+    txn_result = await db.execute(select(PaymentTransaction).where(PaymentTransaction.order_id == order_id))
     transaction = txn_result.scalar_one_or_none()
     t_user_id = transaction.user_id if transaction else None
+    t_payment_status = transaction.payment_status if transaction else "PENDING"
 
-    # If already paid in DB, return success immediately
+    # Resolve payment_status: DB transaction status takes precedence
+    def resolve_status(db_status: str) -> str:
+        mapping = {
+            "SUCCESS": "SUCCESS",
+            "FAILED": "FAILED",
+            "CANCELLED": "CANCELLED",
+            "USER_DROPPED": "USER_DROPPED",
+        }
+        return mapping.get(db_status, "PENDING")
+
+    # Already paid in DB
     if o_is_paid:
-        return {"verified": True, "order_id": o_order_id, "order_status": "PAID", "payment_status": "SUCCESS"}
+        return {
+            "verified": True,
+            "order_id": o_order_id,
+            "order_status": "PAID",
+            "payment_status": "SUCCESS",
+            "razorpay_payment_id": o_razorpay_payment_id,
+        }
 
     # Check live status from Razorpay payment link
     if not o_plink_id:
-        return {"verified": False, "order_id": o_order_id, "order_status": "PENDING", "payment_status": "PENDING"}
+        return {
+            "verified": False,
+            "order_id": o_order_id,
+            "order_status": o_order_status,
+            "payment_status": resolve_status(t_payment_status),
+            "razorpay_payment_id": o_razorpay_payment_id,
+        }
 
     try:
         link = get_client().payment_link.fetch(o_plink_id)
-        live_status = link.get("status")
+        live_status = link.get("status")  # created, partially_paid, paid, cancelled, expired
         link_payments = link.get("payments") or []
         rz_payment_id = link_payments[0].get("payment_id") if link_payments else None
+        rz_payment_status = link_payments[0].get("status") if link_payments else None  # captured, failed, created
 
-        if live_status == "paid" and rz_payment_id and t_user_id:
-            now = datetime.utcnow()
-            await db.execute(update(PaymentOrder).where(PaymentOrder.order_id == o_order_id).values(
-                is_paid=True, order_status="PAID", cf_payment_id=rz_payment_id, paid_at=now
-            ))
-            await db.execute(update(PaymentTransaction).where(PaymentTransaction.order_id == o_order_id).values(
-                payment_status="SUCCESS", cashfree_payment_id=rz_payment_id, payment_time=now
-            ))
-            plan = await get_plan_by_code(db, o_plan)
-            end_date = now + timedelta(days=plan.duration_days) if plan.duration_days else None
-            mem_result = await db.execute(
-                select(UserMembership).where(UserMembership.user_id == t_user_id, UserMembership.is_current == True)
-            )
-            membership = mem_result.scalar_one_or_none()
-            if membership:
-                await db.execute(update(UserMembership).where(UserMembership.id == membership.id).values(
-                    plan_id=plan.id, order_id=o_order_id, status="ACTIVE", start_date=now, activated_at=now
+        # Map Razorpay live statuses to our statuses
+        if live_status == "paid" and rz_payment_id:
+            if t_user_id:
+                now = datetime.utcnow()
+                await db.execute(update(PaymentOrder).where(PaymentOrder.order_id == o_order_id).values(
+                    is_paid=True, order_status="PAID", payment_status="SUCCESS",
+                    razorpay_payment_id=rz_payment_id, paid_at=now
                 ))
-            else:
-                db.add(UserMembership(
-                    user_id=t_user_id, plan_id=plan.id, order_id=o_order_id,
-                    status="ACTIVE", start_date=now, end_date=end_date, activated_at=now, is_current=True,
+                await db.execute(update(PaymentTransaction).where(PaymentTransaction.order_id == o_order_id).values(
+                    payment_status="SUCCESS", cashfree_payment_id=rz_payment_id, payment_time=now
                 ))
-            from src.models.models import CLUser
-            await db.execute(update(CLUser).where(CLUser.id == t_user_id).values(
-                active_plan_code=plan.plan_code, subscription_status="ACTIVE",
-                subscription_start_date=now, subscription_end_date=end_date,
-            ))
-            await db.commit()
-            return {"verified": True, "order_id": o_order_id, "order_status": "PAID", "payment_status": "SUCCESS", "razorpay_payment_id": rz_payment_id}
+                await _activate_membership(db, t_user_id, order.plan, o_order_id, now)
+                await db.commit()
+            return {
+                "verified": True,
+                "order_id": o_order_id,
+                "order_status": "PAID",
+                "payment_status": "SUCCESS",
+                "razorpay_payment_id": rz_payment_id,
+            }
 
-        return {"verified": False, "order_id": o_order_id, "order_status": "PENDING", "payment_status": "PENDING", "razorpay_live_status": live_status}
+        if live_status == "cancelled":
+            payment_status = "CANCELLED"
+        elif rz_payment_status == "failed":
+            payment_status = "FAILED"
+        elif live_status in ("created", "partially_paid") and not link_payments:
+            payment_status = "USER_DROPPED"
+        else:
+            payment_status = resolve_status(t_payment_status)
+
+        return {
+            "verified": False,
+            "order_id": o_order_id,
+            "order_status": o_order_status,
+            "payment_status": payment_status,
+            "razorpay_payment_id": rz_payment_id,
+        }
 
     except Exception as e:
-        return {"verified": False, "order_id": o_order_id, "order_status": "PENDING", "error": str(e)}
+        return {
+            "verified": False,
+            "order_id": o_order_id,
+            "order_status": o_order_status,
+            "payment_status": resolve_status(t_payment_status),
+            "razorpay_payment_id": o_razorpay_payment_id,
+        }
 
 
 async def get_order_by_id(db: AsyncSession, order_id: str, user_email: str, payment_id: str = None):
@@ -439,91 +509,63 @@ async def get_order_by_id(db: AsyncSession, order_id: str, user_email: str, paym
     }
 
 
-async def handle_payment_webhook(db: AsyncSession, payload: dict, webhook_signature: str, webhook_body: bytes):
-    # Verify webhook signature only if secret is configured and signature is provided
-    if settings.RAZORPAY_WEBHOOK_SECRET and settings.RAZORPAY_WEBHOOK_SECRET != "your_webhook_secret" and webhook_signature:
-        expected = hmac.new(settings.RAZORPAY_WEBHOOK_SECRET.encode(), webhook_body, hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(expected, webhook_signature):
-            return None, "Invalid webhook signature"
+def check_webhook_signature(signature: str, body: bytes):
+    """Returns error string if invalid, None if valid."""
+    secret = settings.RAZORPAY_WEBHOOK_SECRET
+    if not secret or secret == "your_webhook_secret":
+        return None  # webhook secret not configured, skip verification
+    if not signature:
+        return "Missing X-Razorpay-Signature"
+    expected = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, signature):
+        return "Invalid webhook signature"
+    return None
 
-    event = payload.get("event")
+
+async def handle_payment_webhook(db: AsyncSession, payload: dict):
+    event = payload.get("event", "")
     entity = payload.get("payload", {}).get("payment", {}).get("entity", {})
     payment_link_entity = payload.get("payload", {}).get("payment_link", {}).get("entity", {})
 
     razorpay_payment_id = entity.get("id")
     razorpay_order_id = entity.get("order_id")
     notes = entity.get("notes") or payment_link_entity.get("notes", {})
-    order_id = notes.get("order_id") if notes else None
+    internal_order_id = notes.get("order_id") if notes else None
 
-    if not order_id:
-        return None, "order_id not found in notes"
-
-    order_result = await db.execute(select(PaymentOrder).where(PaymentOrder.order_id == order_id))
-    payment_order = order_result.scalar_one_or_none()
+    # Try to find order by razorpay_order_id first, fallback to internal order_id from notes
+    payment_order = None
+    if razorpay_order_id:
+        result = await db.execute(select(PaymentOrder).where(PaymentOrder.razorpay_order_id == razorpay_order_id))
+        payment_order = result.scalar_one_or_none()
+    if not payment_order and internal_order_id:
+        result = await db.execute(select(PaymentOrder).where(PaymentOrder.order_id == internal_order_id))
+        payment_order = result.scalar_one_or_none()
     if not payment_order:
-        return None, "Order not found"
+        return  # unknown order, ignore silently
 
-    txn_result = await db.execute(select(PaymentTransaction).where(PaymentTransaction.order_id == order_id))
+    txn_result = await db.execute(select(PaymentTransaction).where(PaymentTransaction.order_id == payment_order.order_id))
     transaction = txn_result.scalar_one_or_none()
-
     now = datetime.utcnow()
 
-    if event in ("payment.captured", "payment_link.paid"):
+    if event in ("payment.captured", "order.paid"):
         payment_order.is_paid = True
         payment_order.order_status = "PAID"
-        payment_order.cf_payment_id = razorpay_payment_id
+        payment_order.payment_status = "SUCCESS"
+        payment_order.razorpay_payment_id = razorpay_payment_id
         payment_order.paid_at = now
-
         if transaction:
             transaction.payment_status = "SUCCESS"
             transaction.cashfree_payment_id = razorpay_payment_id
             transaction.payment_time = now
+            await _activate_membership(db, transaction.user_id, payment_order.plan, payment_order.order_id, now)
 
-            plan = await get_plan_by_code(db, payment_order.plan)
-            end_date = now + timedelta(days=plan.duration_days) if plan.duration_days else None
-
-            mem_result = await db.execute(
-                select(UserMembership).where(UserMembership.user_id == transaction.user_id, UserMembership.is_current == True)
-            )
-            membership = mem_result.scalar_one_or_none()
-
-            if membership:
-                membership.plan_id = plan.id
-                membership.order_id = order_id
-                membership.status = "ACTIVE"
-                membership.start_date = now
-                membership.end_date = end_date
-                membership.activated_at = now
-            else:
-                membership = UserMembership(
-                    user_id=transaction.user_id,
-                    plan_id=plan.id,
-                    order_id=order_id,
-                    status="ACTIVE",
-                    start_date=now,
-                    end_date=end_date,
-                    activated_at=now,
-                    is_current=True,
-                )
-                db.add(membership)
-
-            from src.models.models import CLUser
-            await db.execute(
-                update(CLUser).where(CLUser.id == transaction.user_id).values(
-                    active_plan_code=plan.plan_code,
-                    subscription_status="ACTIVE",
-                    subscription_start_date=now,
-                    subscription_end_date=end_date,
-                )
-            )
-
-    elif event in ("payment.failed", "payment_link.expired"):
+    elif event == "payment.failed":
         payment_order.order_status = "FAILED"
+        payment_order.payment_status = "FAILED"
         if transaction:
             transaction.payment_status = "FAILED"
 
     await db.commit()
-    return {"status": "ok", "event": event}, None
 
 
 async def get_user_payments(db: AsyncSession, user_id, page: int, limit: int):

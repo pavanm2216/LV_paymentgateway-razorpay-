@@ -64,8 +64,11 @@ class PaymentOrder(Base):
     amount = Column(Integer, nullable=False)
     cf_order_id = Column(String, nullable=True)
     cf_payment_id = Column(String, nullable=True)
+    razorpay_order_id = Column(String, nullable=True, index=True)  # order_xxx
+    razorpay_payment_id = Column(String, nullable=True)  # pay_xxx
     payment_session_id = Column(String, nullable=True)
     razorpay_payment_link_id = Column(String, nullable=True)  # plink_XXX
+    payment_status = Column(String, default="PENDING")
     order_status = Column(String, default="PENDING")
     is_paid = Column(Boolean, default=False)
     created_at = Column(DateTime, server_default=func.now())

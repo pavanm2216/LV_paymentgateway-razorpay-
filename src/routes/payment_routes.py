@@ -65,15 +65,22 @@ async def my_payments(
     return await ctrl.get_payment_history(db, user, page, limit)
 
 
-@router.post("/webhook/razorpay")
+@router.post("/webhooks/razorpay")
 async def razorpay_webhook(
     request: Request,
     x_razorpay_signature: str = Header(None),
     db: AsyncSession = Depends(get_db),
 ):
     body = await request.body()
-    payload = await request.json()
-    result, err = await ctrl.handle_webhook(db, payload, x_razorpay_signature, body)
-    if err:
-        return JSONResponse(status_code=400, content={"detail": err})
-    return result
+    if not body:
+        return JSONResponse(status_code=400, content={"detail": "Empty request body"})
+    try:
+        import json
+        payload = json.loads(body)
+    except Exception:
+        return JSONResponse(status_code=400, content={"detail": "Invalid JSON body"})
+    sig_err = await ctrl.verify_webhook_signature(x_razorpay_signature, body)
+    if sig_err:
+        return JSONResponse(status_code=400, content={"detail": sig_err})
+    await ctrl.handle_webhook(db, payload)
+    return JSONResponse(status_code=200, content={"status": "ok"})
