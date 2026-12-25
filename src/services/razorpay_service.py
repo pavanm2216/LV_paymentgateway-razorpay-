@@ -322,8 +322,10 @@ async def verify_payment_by_order(db: AsyncSession, order_id: str, user_email: s
     try:
         link = get_client().payment_link.fetch(o_plink_id)
         live_status = link.get("status")  # created, partially_paid, paid, cancelled, expired
-        link_payments = link.get("payments") or []
-        rz_payment_id = link_payments[0].get("payment_id") if link_payments else None
+        raw_payments = link.get("payments") or []
+        # payments can be a dict with "items" key or a flat list
+        link_payments = raw_payments.get("items", []) if isinstance(raw_payments, dict) else raw_payments
+        rz_payment_id = link_payments[0].get("id") if link_payments else None
         rz_payment_status = link_payments[0].get("status") if link_payments else None  # captured, failed, created
 
         # Map Razorpay live statuses to our statuses
@@ -418,10 +420,11 @@ async def get_order_by_id(db: AsyncSession, order_id: str, user_email: str, paym
                 "short_url": link.get("short_url"),
             }
 
-            link_payments = link.get("payments") or []
+            raw_payments = link.get("payments") or []
+            link_payments = raw_payments.get("items", []) if isinstance(raw_payments, dict) else raw_payments
             rz_payment_id = None
             if link_payments:
-                rz_payment_id = link_payments[0].get("payment_id")  # pay_XXX
+                rz_payment_id = link_payments[0].get("id")  # pay_XXX
                 live_details["razorpay_payment_id"] = rz_payment_id
                 live_details["payment_status"] = link_payments[0].get("status")
 
