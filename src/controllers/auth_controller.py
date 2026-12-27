@@ -26,6 +26,9 @@ class CUsers(CUsersBase):
     id = Column(String, primary_key=True)
     email = Column(String)
     password_hash = Column(String)
+    first_name = Column(String)
+    last_name = Column(String)
+    mobile = Column(String)
 
 
 def _make_token(data: dict, secret: str, expires_delta: timedelta) -> str:
@@ -33,12 +36,17 @@ def _make_token(data: dict, secret: str, expires_delta: timedelta) -> str:
     return jwt.encode(payload, secret, algorithm=settings.ALGORITHM)
 
 
-def create_tokens(user_id: str, email: str) -> dict:
+def create_tokens(user_id: str, email: str, full_name: str = None) -> dict:
     base = {"sub": str(user_id), "email": email}
     return {
         "access_token": _make_token(base, settings.SECRET_KEY, timedelta(minutes=60)),
         "refresh_token": _make_token(base, settings.SECRET_KEY, timedelta(days=7)),
         "token_type": "bearer",
+        "user": {
+            "id": user_id,
+            "email": email,
+            "full_name": full_name,
+        }
     }
 
 
@@ -75,7 +83,7 @@ async def sync_from_reg(token: str, db: AsyncSession):
 
     await db.commit()
     await db.refresh(user)
-    return create_tokens(str(user.id), user.email)
+    return create_tokens(str(user.id), user.email, user.full_name)
 
 
 async def refresh_token(token: str, db: AsyncSession):
@@ -96,7 +104,7 @@ async def refresh_token(token: str, db: AsyncSession):
     if not user:
         raise HTTPException(status_code=401, detail="User not found")
 
-    return create_tokens(str(user.id), user.email)
+    return create_tokens(str(user.id), user.email, user.full_name)
 
 
 async def get_current_user(
@@ -106,9 +114,11 @@ async def get_current_user(
     try:
         payload = jwt.decode(credentials.credentials, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
         user_id = payload.get("sub")
+        email = payload.get("email")
     except (JWTError, TypeError, ValueError):
         raise HTTPException(status_code=401, detail="Invalid or expired token")
 
+    # Get or create CL_Users entry on first payment access
     try:
         user_uuid = uuid_pkg.UUID(user_id)
     except (ValueError, AttributeError):
@@ -116,8 +126,24 @@ async def get_current_user(
 
     result = await db.execute(select(CLUser).where(CLUser.id == user_uuid))
     user = result.scalar_one_or_none()
+
     if not user:
-        raise HTTPException(status_code=401, detail="User not found")
+        # Fetch from cusers to populate CL_Users
+        cuser_result = await db.execute(select(CUsers).where(CUsers.email == email))
+        cuser = cuser_result.scalar_one_or_none()
+        if not cuser:
+            raise HTTPException(status_code=401, detail="User not found")
+        full_name = f"{cuser.first_name or ''} {cuser.last_name or ''}".strip() or email.split("@")[0]
+        user = CLUser(
+            id=user_uuid,
+            email=email,
+            full_name=full_name,
+            phone=cuser.mobile or "0000000000",
+        )
+        db.add(user)
+        await db.commit()
+        await db.refresh(user)
+
     return user
 
 
@@ -134,13 +160,5 @@ async def login(email: str, password: str, db: AsyncSession):
     if not pwd_context.verify(password, cuser.password_hash):
         raise HTTPException(status_code=401, detail="Invalid email or password")
 
-    # Get or create CL_Users entry
-    cl_result = await db.execute(select(CLUser).where(CLUser.email == email))
-    user = cl_result.scalar_one_or_none()
-    if not user:
-        user = CLUser(id=uuid_pkg.uuid4(), email=email, full_name=email.split("@")[0])
-        db.add(user)
-        await db.commit()
-        await db.refresh(user)
-
-    return create_tokens(str(user.id), user.email)
+    full_name = f"{cuser.first_name or ''} {cuser.last_name or ''}".strip()
+    return create_tokens(cuser.id, email, full_name)
